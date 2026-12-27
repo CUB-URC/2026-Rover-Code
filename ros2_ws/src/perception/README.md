@@ -102,6 +102,10 @@ Runs YOLO on camera images and publishes boxes for the classes supported by the 
 
 The detector preserves the input stamp and optical frame. Boxes use full input pixels, even on the half-size debug view. Raw image and debug queues use best effort and depth 1. Debug rendering runs only with an active subscriber. Model errors, invalid output, missing frame IDs and unset stamps produce an error status and no array. Skipped input frames produce neither event. Match health and detections by header. Consumers need independent expiry for dropped messages or camera loss. A best box is never a verified 3D goal.
 
+Treat `mission/object_detection` as a display hint. A subscriber that caches the last box can display it indefinitely. For a current-frame overlay, use the stamped array and matching OK status. Clear the overlay on an empty array, error, unmatched frame or expiry. Never carry a box into a newer image, even on a skipped frame. With depth-one queues, silence cannot distinguish a skip, a dropped result and a stalled source. Enforce a local deadline even when no callbacks arrive.
+
+The detector rejects the entire frame if any box is malformed. A partial result would otherwise look complete. The checked-in hammer model does not establish support for mallets or bottles. Check the actual class IDs against the export and supply the corresponding ordered `class_names` before use.
+
 **Models** live in `perception/models/<class_name>/best.onnx`. Export from Roboflow as ONNX for Jetson deployment (avoids full PyTorch).
 
 | Model | Status |
