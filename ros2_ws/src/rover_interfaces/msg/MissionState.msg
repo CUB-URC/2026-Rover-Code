@@ -1,4 +1,5 @@
 # State snapshot for observers, never authority to execute.
+# Source ROS time at state snapshot. Zero stamp is unknown.
 std_msgs/Header header
 string run_id
 uint64 clock_epoch

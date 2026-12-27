@@ -1,4 +1,5 @@
 # One named quantity per sample. Separate requests, applied reports, estimates and observations.
+# Source ROS time at quantity event (request, application report, estimate or measurement). Zero stamp is unknown.
 std_msgs/Header header
 string run_id
 string device_id

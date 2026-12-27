@@ -1,4 +1,6 @@
 # The executive must already hold a stationary base interlock.
+# Source ROS time at goal generation. Zero stamp is invalid.
+std_msgs/Header header
 string run_id
 uint64 clock_epoch
 uint64 permit_generation
@@ -7,8 +9,11 @@ string skill
 string tool_id
 string calibration_id
 string target_observation_id
+# Strictly positive from generation including transit. Zero means invalid.
 builtin_interfaces/Duration timeout
 ---
+# SUCCEEDED requires VERIFIED. ABORTED carries BLOCKED or ABORTED.
+# CANCELED requires CANCELED after the executor confirms safe cancellation.
 uint8 BLOCKED=0
 uint8 VERIFIED=1
 uint8 ABORTED=2

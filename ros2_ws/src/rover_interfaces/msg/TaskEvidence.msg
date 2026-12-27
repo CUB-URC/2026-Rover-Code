@@ -1,4 +1,5 @@
 # Immutable reference in the onboard journal. Use a relative, allow-listed artifact key.
+# Source ROS time at evidence event. Zero stamp is unknown.
 std_msgs/Header header
 string run_id
 uint64 clock_epoch

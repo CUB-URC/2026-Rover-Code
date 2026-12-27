@@ -57,3 +57,43 @@ def test_invalid_defaults():
     assert not TaskEvidence().verified
     assert ExecuteTask.Result().outcome == ExecuteTask.Result.BLOCKED
     assert Manipulate.Result().outcome == Manipulate.Result.BLOCKED
+
+
+def test_image_only_detection():
+    box = Observation(quality=Observation.IMAGE_ONLY, class_id='hammer',
+                      center_x_px=35.5, center_y_px=21.0, width_px=15.0,
+                      height_px=12.0, detection_score=0.875)
+    box.header.frame_id = 'camera_optical'
+    box.header.stamp.sec = 12
+    box.ttl.nanosec = 100_000_000
+    decoded = deserialize_message(serialize_message(box), Observation)
+    assert decoded == box
+    assert decoded.estimate == Observation().estimate
+    assert not decoded.clock_uncertainty_known and not decoded.pair_skew_known
+
+
+def test_unknown_ages_are_distinct_from_known_zero():
+    decision = Decision()
+    assert not decision.source_age_known and not decision.coverage_age_known
+    decision.source_age_known = True
+    decision.coverage_age_known = True
+    decision.coverage_age_upper.sec = 1
+    decision.coverage_age_upper.nanosec = 7
+    decoded = deserialize_message(serialize_message(decision), Decision)
+    assert decoded == decision
+    assert decoded.source_age_upper.sec == decoded.source_age_upper.nanosec == 0
+
+
+@pytest.mark.parametrize('kind,field', [
+    (Intent, 'ttl'), (Observation, 'ttl'),
+    (ExecuteTask.Goal, 'timeout'), (Manipulate.Goal, 'timeout'),
+])
+def test_deadlines_share_a_duration_and_generation_stamp(kind, field):
+    message = kind()
+    assert message.header.stamp.sec == message.header.stamp.nanosec == 0
+    duration = getattr(message, field)
+    assert duration.sec == duration.nanosec == 0
+    message.header.stamp.sec = 36
+    duration.sec = 1
+    duration.nanosec = 500_000_000
+    assert deserialize_message(serialize_message(message), kind) == message

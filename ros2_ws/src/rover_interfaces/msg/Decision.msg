@@ -1,4 +1,5 @@
 # Read-only audit. Do not accept this topic as a command.
+# Source ROS time at decision evaluation. Zero stamp is unknown.
 std_msgs/Header header
 string run_id
 uint64 clock_epoch
@@ -13,6 +14,9 @@ uint8 HELD=1
 uint8 ELIGIBLE=2
 uint8 state
 string[] reasons
-uint32 source_age_upper_ms
-uint32 coverage_age_upper_ms
+# Nonnegative bounds at evaluation. Unknown ages cannot establish freshness.
+bool source_age_known
+builtin_interfaces/Duration source_age_upper
+bool coverage_age_known
+builtin_interfaces/Duration coverage_age_upper
 bool feedback_confirmed

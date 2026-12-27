@@ -39,3 +39,12 @@ TEST(Contracts, ObservationKeepsIdentityAndUncertainty) {
   EXPECT_NE(copy.quality, msg::Observation::METRIC_POSE);
   EXPECT_DOUBLE_EQ(copy.estimate.covariance[14], 0.0025);
 }
+
+TEST(Contracts, UninitializedBoundsAreUnknown) {
+  EXPECT_FALSE(msg::Decision{}.source_age_known);
+  EXPECT_FALSE(msg::Decision{}.coverage_age_known);
+  EXPECT_FALSE(msg::Observation{}.pair_skew_known);
+  EXPECT_FALSE(msg::Observation{}.clock_uncertainty_known);
+  EXPECT_EQ(action::ExecuteTask::Goal{}.header.stamp.sec, 0);
+  EXPECT_EQ(action::Manipulate::Goal{}.header.stamp.sec, 0);
+}
