@@ -1,0 +1,22 @@
+# Request a pre-registered, locally reviewed skill. No arbitrary actuator payload.
+string run_id
+uint64 clock_epoch
+string task_id
+string profile_id
+string skill
+string target_role
+string trigger_event_id
+builtin_interfaces/Duration timeout
+---
+uint8 BLOCKED=0
+uint8 VERIFIED=1
+uint8 ABORTED=2
+uint8 CANCELED=3
+uint8 outcome
+string reason
+string[] evidence_ids
+---
+string step
+string target_observation_id
+string[] held_resources
+string blocking_reason

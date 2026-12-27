@@ -1,0 +1,24 @@
+# The executive must already hold a stationary base interlock.
+string run_id
+uint64 clock_epoch
+uint64 permit_generation
+string task_id
+string skill
+string tool_id
+string calibration_id
+string target_observation_id
+builtin_interfaces/Duration timeout
+---
+uint8 BLOCKED=0
+uint8 VERIFIED=1
+uint8 ABORTED=2
+uint8 CANCELED=3
+uint8 outcome
+string reason
+string[] evidence_ids
+---
+string phase
+bool reference_valid
+bool base_stationary
+bool retention_verified
+string latest_observation_id
