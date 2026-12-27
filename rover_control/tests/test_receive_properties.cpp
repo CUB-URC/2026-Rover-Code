@@ -46,7 +46,7 @@ int main() {
                     c.handle_packet({++seq, SetModeCmd{requested}}, current);
                     if (!latched && requested != source) {
                         source = requested;
-                        expiry = current + 0.15;
+                        expiry = current + (requested == Mode::Autonomous ? 0.5 : 0.15);
                         have_input = false;
                     }
                     break;

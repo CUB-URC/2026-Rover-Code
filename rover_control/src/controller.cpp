@@ -19,7 +19,7 @@ LedState led_for_mode(Mode mode) {
 RoverController::RoverController(ControllerConfig cfg)
     : cfg_(cfg), link_wd_(cfg.watchdog_timeout_s) {
     for (double seconds : {cfg_.teleop_timeout_s, cfg_.autonomy_timeout_s,
-                           cfg_.watchdog_timeout_s}) {
+                           cfg_.watchdog_timeout_s, cfg_.autonomy_start_timeout_s}) {
         if (!std::isfinite(seconds) || seconds <= 0.0)
             throw std::invalid_argument("expected positive, finite timeouts");
     }
@@ -50,6 +50,20 @@ void RoverController::hold(StopReason reason) {
 
 double RoverController::lifetime() const {
     return mode_ == Mode::Teleop ? cfg_.teleop_timeout_s : cfg_.autonomy_timeout_s;
+}
+
+void RoverController::local_estop() {
+    estop_ = true;
+    hold(StopReason::EStop);
+}
+
+bool RoverController::reset_clock_fault(double now_s) {
+    if (!clock_fault_ || !std::isfinite(now_s) || now_s < 0.0) return false;
+    local_estop();
+    last_time_s_ = now_s;
+    link_wd_ = Watchdog(cfg_.watchdog_timeout_s);
+    clock_fault_ = false;
+    return true;
 }
 
 bool RoverController::advance(double now_s) {
@@ -92,11 +106,16 @@ bool RoverController::handle_bytes(const uint8_t* data, std::size_t len, double 
 
 bool RoverController::handle_packet(const Packet& pkt, double now_s) {
     const auto* stop = std::get_if<EStopCmd>(&pkt.msg);
-    if (stop && stop->engage) {
-        estop_ = true;
-        hold(StopReason::EStop);
+    if (stop && stop->engage) local_estop();
+    if (!advance(now_s)) {
+        // Consume ordered sequence numbers without accepting any motion or
+        // release. A packet seen during a fault must not replay after reset.
+        if (!std::holds_alternative<Telemetry>(pkt.msg) && is_fresh(pkt.seq)) {
+            have_seq_ = true;
+            last_seq_ = pkt.seq;
+        }
+        return false;
     }
-    if (!advance(now_s)) return false;
     if (!is_fresh(pkt.seq)) {
         ++stats_.stale;
         return false;
@@ -117,8 +136,11 @@ bool RoverController::handle_packet(const Packet& pkt, double now_s) {
             if (m->mode != mode_) {
                 hold(StopReason::Idle);
                 mode_ = m->mode;
-                if (mode_ == Mode::Teleop || mode_ == Mode::Autonomous)
-                    deadline_s_ = now_s + lifetime();
+                if (mode_ == Mode::Teleop) deadline_s_ = now_s + lifetime();
+                // The planner may need a longer window to provide its first
+                // sample. No output until then. Repeats cannot renew this grant.
+                if (mode_ == Mode::Autonomous)
+                    deadline_s_ = now_s + cfg_.autonomy_start_timeout_s;
             }
         } else if (const auto* d = std::get_if<DriveCmd>(&pkt.msg);
                    d && mode_ == Mode::Teleop) {

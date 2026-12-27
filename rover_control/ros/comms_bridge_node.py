@@ -55,6 +55,8 @@ class CommsBridge(Node):
         cfg.watchdog_timeout_s = float(p("link_timeout_s", 0.5).value)
         cfg.autonomy_timeout_s = float(p("autonomy_timeout_s", cfg.autonomy_timeout_s).value)
         cfg.teleop_timeout_s = float(p("teleop_timeout_s", cfg.teleop_timeout_s).value)
+        cfg.autonomy_start_timeout_s = float(
+            p("autonomy_start_timeout_s", cfg.autonomy_start_timeout_s).value)
         max_linear = float(p("max_linear", 0.3).value)
         max_angular = float(p("max_angular", 0.3).value)
 
@@ -68,6 +70,7 @@ class CommsBridge(Node):
         self.led_pub = self.create_publisher(String, "/comms/led", 10)
         self.create_subscription(Twist, "/autonomy/cmd_vel", self.on_autonomy, 10)
         self.create_service(Trigger, "/emergency_stop", self.on_estop_service)
+        self.create_service(Trigger, "/comms/reset_clock_fault", self.on_clock_reset)
 
         self.create_timer(1.0 / rate_hz, self.tick)
         self.create_timer(0.2, self.publish_status)
@@ -86,6 +89,12 @@ class CommsBridge(Node):
         response.success = True
         response.message = "E-stop engaged. Release it from the base station (START)."
         self.get_logger().warn("E-stop engaged via /emergency_stop service")
+        return response
+
+    def on_clock_reset(self, request, response):
+        response.success = self.core.reset_clock_fault(time.monotonic())
+        response.message = ("Clock origin reset, software stop latched. Verify before release."
+                            if response.success else "No fault or invalid clock sample.")
         return response
 
     def tick(self):
@@ -113,7 +122,8 @@ class CommsBridge(Node):
         self.mode_pub.publish(String(data=ctrl.mode.name))
         reason = self.last_out.reason if self.last_out else StopReason.Idle
         led = self.last_out.led.name if self.last_out else "Off"
-        self.reason_pub.publish(String(data="None" if reason == StopReason.None_ else reason.name))
+        status = "None" if reason == StopReason.None_ else reason.name
+        self.reason_pub.publish(String(data="InvalidClock" if ctrl.clock_fault else status))
         self.led_pub.publish(String(data=led))
 
     def stop_motors(self):

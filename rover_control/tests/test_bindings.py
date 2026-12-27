@@ -87,7 +87,8 @@ def test_configurable_input_deadlines():
 
 @pytest.mark.parametrize("value", [0.0, -0.01, float("nan"), float("inf")])
 def test_invalid_timeouts_fail_construction(value):
-    for field in ("watchdog_timeout_s", "teleop_timeout_s", "autonomy_timeout_s"):
+    for field in ("watchdog_timeout_s", "teleop_timeout_s", "autonomy_timeout_s",
+                  "autonomy_start_timeout_s"):
         cfg = rover.ControllerConfig()
         setattr(cfg, field, value)
         with pytest.raises(ValueError):
@@ -302,3 +303,151 @@ def test_sniff_handles_rover_packets_and_text_together():
     assert "[text] hello rover" in lines
     assert sn.sticks.frames == 1
     assert not any(l == "[text] A" for l in lines)     # split-frame tail is not text
+
+
+def test_base_station_restart_reserves_sequences(tmp_path, monkeypatch):
+    """Survive an abrupt sender restart without reopening the receiver window."""
+    from rover import client
+    from rover.base_station import send_input
+    radio = _FakeLink()
+    monkeypatch.setattr(client, "UdpLink", lambda *a, **kw: radio)
+    db = tmp_path / "sequences.sqlite3"
+    receiver = RoverController()
+
+    def deliver(now):
+        while radio.sent:
+            assert receiver.handle_bytes(radio.sent.pop(0), now)
+        return receiver.update(now)
+
+    first = connect("127.0.0.1", sequence_db=db)
+    for _ in range(300):
+        first.heartbeat()
+    first.release_estop()
+    old_release = radio.sent[-1]
+    first.estop()
+    assert not deliver(0.0).enabled
+    assert receiver.estopped
+    # No graceful shutdown or final write by the original process.
+    second = connect("127.0.0.1", sequence_db=db)
+    assert 0 < second.last_seq - first.last_seq < 128
+    assert not receiver.handle_bytes(old_release, 0.7)
+    assert receiver.estopped
+    send_input(second, 0.4, 0.0, ["release", Mode.Teleop])
+    assert not deliver(0.71).enabled
+    assert not receiver.estopped and receiver.mode == Mode.Idle
+    send_input(second, 0.0, 0.0, [Mode.Teleop])
+    send_input(second, 0.5, 0.0, [])
+    assert deliver(0.72).enabled
+    send_input(second, 0.5, 0.0, [])
+    assert not deliver(0.93).enabled
+    send_input(second, 0.5, 0.0, [Mode.Teleop])
+    assert not deliver(0.94).enabled
+    send_input(second, 0.0, 0.0, [Mode.Teleop])
+    send_input(second, 0.5, 0.0, [])
+    assert deliver(0.95).enabled
+    send_input(second, 0.0, 0.0, ["release", "estop"])
+    assert not deliver(0.96).enabled and receiver.estopped
+
+
+def test_block_wrap_and_changed_reservation(tmp_path, monkeypatch):
+    from rover import client
+    radio = _FakeLink()
+    monkeypatch.setattr(client, "SerialLink", lambda *a: radio)
+    db = tmp_path / "sequences.sqlite3"
+    blocks = client._SequenceBlocks
+    # Start one reservation before rollover, then switch senders.
+    import sqlite3
+    from contextlib import closing
+    endpoint = "serial:fake"
+    blocks(db, endpoint)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sequence_blocks SET last_seq=65408")
+    first = connect(serial="fake", sequence_db=db)
+    for _ in range(128):
+        first.heartbeat()
+    assert first.last_seq == 0
+    second = connect(serial="fake", sequence_db=db)
+    second.heartbeat()
+    assert decode(radio.sent[-1]).seq == 1
+    with pytest.raises(RuntimeError, match="another sender"):
+        first.heartbeat()
+    with pytest.raises(RuntimeError, match="restart"):
+        first.release_estop()
+    first.estop()
+    assert decode(radio.sent[-1]).msg.engage
+
+
+def test_autonomy_startup_wait_is_bounded_and_never_renews_motion():
+    cfg = rover.ControllerConfig()
+    cfg.autonomy_start_timeout_s = 0.40
+    ctrl = RoverController(cfg)
+    ctrl.handle_packet(Packet(1, SetModeCmd(Mode.Autonomous)), 0.0)
+    assert not ctrl.update(0.2).enabled
+    ctrl.set_autonomy_command(0.2, 0.0, 0.25)
+    assert ctrl.update(0.39).enabled
+    ctrl.handle_packet(Packet(2, SetModeCmd(Mode.Autonomous)), 0.39)
+    ctrl.set_autonomy_command(0.6, 0.0, 0.41)
+    assert not ctrl.update(0.41).enabled and ctrl.mode == Mode.Idle
+    ctrl.handle_packet(Packet(3, SetModeCmd(Mode.Autonomous)), 0.5)
+    ctrl.handle_packet(Packet(4, rover.Heartbeat()), 0.8)
+    ctrl.set_autonomy_command(0.6, 0.0, 0.91)
+    assert not ctrl.update(0.91).enabled
+    ctrl.handle_packet(Packet(5, SetModeCmd(Mode.Autonomous)), 1.0)
+    ctrl.set_autonomy_command(0.6, 0.0, 1.01)
+    assert ctrl.update(1.02).enabled
+
+
+def test_clock_reset_rejects_replayed_release_and_needs_new_grant():
+    c = RoverController()
+    assert not c.reset_clock_fault(1.0)
+    c.handle_packet(Packet(40100, SetModeCmd(Mode.Teleop)), 4.0)
+    c.handle_packet(Packet(40101, DriveCmd(0.3, 0.0)), 4.01)
+    assert c.update(4.02).enabled
+    c.local_estop()
+    assert not c.update(1.0).enabled and c.clock_fault
+    release = Packet(40102, EStopCmd(False))
+    assert not c.handle_packet(release, 1.1)
+    for now in (-1.0, float("nan"), float("inf")):
+        assert not c.reset_clock_fault(now)
+    assert c.reset_clock_fault(1.2)
+    assert c.estopped and not c.clock_fault and not c.link_ok(1.2)
+    assert not c.handle_packet(release, 1.3)
+    assert c.estopped
+    assert c.handle_packet(Packet(40103, EStopCmd(False)), 1.31)
+    assert not c.estopped
+    c.handle_packet(Packet(40104, DriveCmd(0.5, 0.0)), 1.32)
+    assert not c.update(1.33).enabled
+    c.handle_packet(Packet(40105, SetModeCmd(Mode.Teleop)), 1.34)
+    c.handle_packet(Packet(40106, DriveCmd(0.5, 0.0)), 1.35)
+    assert c.update(1.36).enabled
+
+
+def test_cli_release_waits_for_deliberate_selection(tmp_path, monkeypatch):
+    """Exercise two real CLI starts with an in-memory radio and a temporary home."""
+    from rover import base_station, client
+
+    monkeypatch.setattr(base_station.Path, "home", lambda: tmp_path)
+    link = _FakeLink()
+    monkeypatch.setattr(client, "UdpLink", lambda *args, **kwargs: link)
+    monkeypatch.setattr(base_station.time, "sleep", lambda _: None)
+
+    def run(*args):
+        def poll(self):
+            if hasattr(self, "polled"):
+                raise KeyboardInterrupt
+            self.polled = True
+            return 0.0, 0.0, []
+
+        monkeypatch.setattr(base_station.FakeInput, "poll", poll)
+        link.sent.clear()
+        base_station.main(["--fake", "--rover-ip", "127.0.0.1", *args])
+        return [decode(data) for data in link.sent]
+
+    original = run()
+    assert any(isinstance(p.msg, SetModeCmd) for p in original)
+    released = run("--release")
+    assert released[0].seq > original[-1].seq
+    assert isinstance(released[0].msg, EStopCmd) and not released[0].msg.engage
+    assert not any(isinstance(p.msg, SetModeCmd) for p in released)
+    armed = run("--release", "--mode", "autonomous")
+    assert any(isinstance(p.msg, SetModeCmd) and p.msg.mode == Mode.Autonomous for p in armed)

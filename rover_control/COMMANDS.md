@@ -62,7 +62,7 @@ rover.close()
 **Positive angular means turn left.**
 
 "Sent 3×" means safety-critical commands are repeated in case the radio drops one. Each copy
-has its own sequence number, and repeats are harmless.
+has its own sequence number. A repeated mode while active cannot renew a command.
 
 Without a real link (for tests), pass your own send/receive functions:
 `CommandClient(send=my_send, recv=my_recv)`. See `tests/test_bindings.py`.
@@ -86,8 +86,9 @@ to `/drive/cmd_vel` for the drive team's `drive_controller`.
 | *(none)* | | Real gamepad, sends to the rover PC at `10.10.10.5` |
 | `--rover-ip 127.0.0.1` | `10.10.10.5` | Where the rover is. **Use `127.0.0.1` when both run on your laptop.** |
 | `--fake` | off | No gamepad needed: scripted stick movement, starts in Teleop |
-| `--mode teleop` | Teleop with `--fake`, else none | Put the rover in a mode on startup: `idle`, `teleop`, `autonomous`, `arrived` |
-| `--release` | off | Release a latched e-stop on startup |
+| `--mode teleop` | Teleop with `--fake` unless releasing, else none | Put the rover in a mode on startup: `idle`, `teleop`, `autonomous`, `arrived` |
+| `--release` | off | Request release to Idle. This flag alone never selects a driving mode, even with `--fake`. |
+| `--sequence-db` | `~/.rover/sequences.sqlite3` | Reuse the same local file and radio endpoint across restarts. |
 | `--print-axes` | off | Print raw gamepad axis/button numbers (to check the mapping) |
 | `--serial COM5` | UDP | Send over a serial radio (RFD900) instead of the network |
 | `--baud 57600` | `57600` | Serial radio baud rate |
@@ -161,7 +162,8 @@ LED colours are the historical URC convention. Check them against the 2027 rules
 
 Notes:
 - **Changing mode** clears old stick/autonomy commands, so the rover never carries motion from one mode into another.
-- **The mode survives a link loss.** If the radio drops in Teleop, the rover stops, but it is still in Teleop when the link comes back.
+- **Required link loss revokes the selection.** On a command gap or release, verify Idle and check the source. Center both sticks and press A or X again. Only fresh matching input can enable output. The planner cannot grant itself control.
+- The first autonomy sample has a bounded startup window (500 ms by default). The output stays zero while waiting. Once a sample arrives, the 150 ms command limit applies. Repeating the current mode before expiry never extends either deadline.
 
 ---
 
@@ -181,17 +183,27 @@ About 5 times a second the virtual rover prints the command it would publish to 
 | `STOP(LinkLost)` | Active selection expired with no valid link | Investigate the loss. Reestablish a qualified session before reselection. |
 | `STOP(NoAutonomyCmd)` | Waiting for or missing a fresh autonomy request | Verify source timing and a new selection after expiry. |
 | `STOP(NoTeleopCmd)` | Waiting for or missing a fresh operator request | Verify source timing and a new selection after expiry. |
-| `STOP(InvalidClock)` | Time moved backwards or became invalid | Hold until a new trustworthy session is established. |
+| `STOP(InvalidClock)` | Time moved backwards or became invalid | Verify the local time source, reset the clock fault, then follow stop recovery. |
 | `STOP(InvalidInput)` | A non-finite command reached the controller | Diagnose the source before new selection. |
 | `STOP(Idle)` | Deliberately held | Verify state and authorization. |
 
 ### Which stop wins
 
-A latched software stop has display priority. Time faults remain latched. An active mode is revoked on required link loss or input expiry, whichever is observed first. In a tie, link loss is checked first. Default timeouts let the command expire well before the link. Later heartbeats do not revive the retired mode.
+A latched software stop has display priority in the controller. The ROS status topic reports a clock fault separately from the stop latch. Time faults remain latched. An active mode is revoked on required link loss or input expiry, whichever is observed first. In a tie, link loss is checked first. Default timeouts let the command expire well before the link. Later heartbeats do not revive the retired mode.
 
 ## 6. Stop behavior
 
 Even a reordered stop request takes effect. An in-order release consumes all prior motion requests. The old sequence watermark survives a period of silence. The version 2 wire cannot prove a new session or a fresh human grant after restart. Do not retry release to work around a mismatch. Independent inhibition and physical verification are still required.
+
+### Base station restarts
+
+`rover-base` reserves 128 consecutive sequence numbers at a time in a local SQLite database before sending. After a crash, the next process skips the unused tail. This requires one sender, a stable endpoint (UDP host and port or serial port), and persistent storage. A failed reservation blocks normal sends. Emergency stop requests can still pass the reservation check. Disk latency and transport loss still require measurement.
+
+For Python use `connect(..., sequence_db=path)` with the same path on every invocation. Without this option the caller owns the counter via `ClientConfig.initial_seq` (last reserved number, before increment). Keep each forward gap below 32,768 including skipped reservations. Changing machines, changing endpoints, missing state, upgrading a running legacy sender or a longer gap requires a coordinated restart under independent inhibition. Avoid simultaneous senders. The database provides ordering continuity only.
+
+### Clock recovery
+
+A fault inhibits normal processing. After verifying monotonic time, call `reset_clock_fault(now_s)` on the controller. It discards the link and both motion sources, retains the sequence watermark and latches a stop. Verify the state before a new in-order release, then reselect and provide fresh input. A normal packet cannot reset a clock fault.
 
 ## 7. State transitions
 
@@ -201,7 +213,7 @@ Boot -> Idle -> explicit mode selection -> waiting for matching input
          |                                 v
          +------ expiry or revoke ------ eligible while fresh
 Stop -> latched -> in-order release -> Idle
-Invalid clock -> inhibited for the session
+Invalid clock -> verified clock reset -> latched stop
 ```
 
 Idle or Arrived selections disable motion. The link and motion watchdogs are separate. This is a receive-side model. It cannot enforce source deadlines outside the controller.
@@ -239,6 +251,7 @@ a function to `CommandClient`, its binding in `python/bindings.cpp`, and tests.
 | Telemetry rate | 5 Hz | `TELEMETRY_HZ` in `rover_node.py` |
 | Link-loss timeout (rover) | 0.5 s | `rover-node --timeout` / `ControllerConfig.watchdog_timeout_s` |
 | Teleop command timeout | 0.15 s | `ControllerConfig.teleop_timeout_s` |
+| First autonomy sample window | 0.5 s | `ControllerConfig.autonomy_start_timeout_s` |
 | Autonomy command timeout | 0.15 s | `ControllerConfig.autonomy_timeout_s` |
 | Telemetry timeout (`link_ok`) | 1.0 s | `ClientConfig.telemetry_timeout_s` |
 | Critical-command repeats | 3 | `ClientConfig.critical_repeats` |

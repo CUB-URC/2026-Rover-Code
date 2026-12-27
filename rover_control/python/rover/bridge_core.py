@@ -10,8 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from . import (DEFAULT_BASE_PORT, DEFAULT_ROVER_PORT, ControllerConfig, DriveOutput, EStopCmd,
-               Packet, RoverController)
+from . import (DEFAULT_BASE_PORT, DEFAULT_ROVER_PORT, ControllerConfig, DriveOutput,
+               RoverController)
 from .link import UdpLink
 
 
@@ -42,8 +42,15 @@ class BridgeCore:
 
     def local_estop(self, now: float) -> None:
         """E-stop from the rover side (e.g. a ROS service). Release only from the base station."""
-        # An engage is always honoured, whatever its sequence number.
-        self.ctrl.handle_packet(Packet(0, EStopCmd(True)), now)
+        # A local stop must never advance the remote sequence or refresh its link.
+        self.ctrl.local_estop()
+        self.ctrl.update(now)
+
+    def reset_clock_fault(self, now: float) -> bool:
+        if not self.ctrl.reset_clock_fault(now):
+            return False
+        self._last_tel = -1e9
+        return True
 
     def step(self, now: float) -> BridgeOutput:
         """Call at a fixed rate (e.g. 50 Hz)."""

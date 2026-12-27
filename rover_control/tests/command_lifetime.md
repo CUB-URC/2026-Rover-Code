@@ -14,14 +14,14 @@ The test returns nonzero on a violation. The pinned 6888766f implementation fail
 
 ## Proposed contract for review
 
-1. Only an explicit valid mode selection followed by a fresh input of that mode may enable output. Clear intent after expiry, mode change, link loss and stop. Link and motion lifetimes are separate. The receive-side test ceiling is 150 ms.
+1. Only an explicit valid mode selection followed by a fresh input of that mode may enable output. Clear intent after expiry, mode change, link loss and stop. Link and motion lifetimes are separate. A received command expires after 150 ms by default. The first autonomy sample may take up to 500 ms to arrive while the output stays zero.
 2. Reject invalid timestamps, clock rollback and stale sequence numbers, including across a link gap. A software stop is always honored. Releasing it clears intent. Fresh packets received during a stop must never be replayed.
 3. Apply the same tests before processing an incoming event and before output. A delayed first tick must not hide a timeout or resurrect the previous request.
 4. An input containing a non-finite scalar is invalid in its entirety. Test timeouts at equality. Require explicit mode reselection and new input after expiry, even when the next input arrives before the next controller tick.
 
 ## Limits
 
-This is one proposed local cache policy. The current wire cannot prove source-generation time, authenticated origin, boot epoch or a new human grant. A delayed, previously unseen packet can appear locally fresh. A restarted client or link loss needs a reviewed session protocol. Testing this file cannot qualify a field command path. Verify physical inhibit, queue drain, selected writer, smoothing, electrical outputs, watchdog independence and stopping with the qualified owners before physical use.
+This is one proposed local cache policy. The current wire cannot prove source-generation time, authenticated origin, boot epoch or a new human grant. A delayed, previously unseen packet can appear locally fresh. The base station can resume sequence numbering on the same endpoint using its persistent reservations. This still leaves session identity unresolved. Testing this file cannot qualify a field command path. Verify physical inhibit, queue drain, selected writer, smoothing, electrical outputs, watchdog independence and stopping with the qualified owners before physical use.
 
 ## Candidate results and remaining failure
 

@@ -36,6 +36,7 @@ struct ControllerConfig {
     double autonomy_timeout_s = 0.15;     // receive-side limit, seconds
     bool stop_on_link_loss_in_autonomy = true;
     double teleop_timeout_s = 0.15;
+    double autonomy_start_timeout_s = 0.5;  // waiting for first sample only
 };
 
 enum class StopReason : uint8_t {
@@ -72,6 +73,12 @@ public:
     void set_autonomy_command(float linear, float angular, double now_s);
 
     DriveOutput update(double now_s);
+
+    // Local only. Reset the time origin while preserving the sequence watermark.
+    // Recovery keeps the software stop latched until a subsequent ordered release.
+    bool reset_clock_fault(double now_s);
+    void local_estop();
+    bool clock_fault() const { return clock_fault_; }
 
     // Builds a telemetry packet for the base station.
     Packet make_telemetry(uint16_t seq, float battery_v) const;
