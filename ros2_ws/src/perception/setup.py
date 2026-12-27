@@ -21,7 +21,7 @@ setup(
     maintainer_email='curoverteam@colorado.edu',
     description='Perception package for YOLO and ArUco detection',
     license='MIT',
-    tests_require=['pytest'],
+    extras_require={'test': ['pytest']},
     entry_points={
         'console_scripts': [
             'aruco_node = perception.aruco_node:main',
