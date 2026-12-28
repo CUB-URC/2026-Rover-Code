@@ -23,13 +23,13 @@ uint8 METRIC_POSITION=2
 uint8 METRIC_POSE=3
 uint8 quality
 # IMAGE_ONLY requires a class and an axis-aligned full-resolution pixel box.
-# Origin top left, x right, y down. Ignore estimate for IMAGE_ONLY and INVALID.
+# Origin top left, x right, y down. No pose is needed.
 string class_id
 float64 center_x_px
 float64 center_y_px
 float64 width_px
 float64 height_px
-# Only METRIC_POSITION and METRIC_POSE carry a metric estimate.
-geometry_msgs/PoseWithCovariance estimate
+# Empty for INVALID and IMAGE_ONLY, exactly one for METRIC_POSITION or METRIC_POSE.
+geometry_msgs/PoseWithCovariance[<=1] estimate
 float32 detection_score
 string reason

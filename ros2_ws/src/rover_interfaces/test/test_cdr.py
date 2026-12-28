@@ -1,6 +1,7 @@
 """Humble wire-format checks that run without initializing a ROS node."""
 
 import pytest
+from geometry_msgs.msg import PoseWithCovariance
 from rclpy.serialization import deserialize_message, serialize_message
 
 from rover_interfaces.action import ExecuteTask, Manipulate
@@ -38,13 +39,14 @@ def test_metric_observation():
     message.quality = Observation.METRIC_POSITION
     message.sequence = 2**48 + 5
     message.ttl.nanosec = 200_000_000
-    message.estimate.pose.position.z = 1.25
-    message.estimate.covariance[14] = 0.0025
+    message.estimate = [PoseWithCovariance()]
+    message.estimate[0].pose.position.z = 1.25
+    message.estimate[0].covariance[14] = 0.0025
     message.observation_id = 'post-019'
     decoded = deserialize_message(serialize_message(message), Observation)
     assert decoded == message
     assert decoded.quality != Observation.METRIC_POSE
-    assert decoded.estimate.covariance[14] == 0.0025
+    assert decoded.estimate[0].covariance[14] == 0.0025
 
 
 def test_invalid_defaults():
@@ -68,8 +70,19 @@ def test_image_only_detection():
     box.ttl.nanosec = 100_000_000
     decoded = deserialize_message(serialize_message(box), Observation)
     assert decoded == box
-    assert decoded.estimate == Observation().estimate
+    assert not decoded.estimate
     assert not decoded.clock_uncertainty_known and not decoded.pair_skew_known
+
+
+def test_image_only_omits_metric_payload():
+    message = Observation(quality=Observation.IMAGE_ONLY, class_id='hammer',
+                          center_x_px=35.5, center_y_px=21.0, width_px=15.0,
+                          height_px=12.0, detection_score=0.875)
+    image_bytes = len(serialize_message(message))
+    message.quality = Observation.METRIC_POSITION
+    message.estimate = [PoseWithCovariance()]
+    # Seven pose doubles plus a 6x6 covariance, allowing CDR alignment.
+    assert len(serialize_message(message)) - image_bytes >= 43 * 8
 
 
 def test_unknown_ages_are_distinct_from_known_zero():

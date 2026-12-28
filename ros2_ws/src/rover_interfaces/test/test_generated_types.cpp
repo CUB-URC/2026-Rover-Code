@@ -30,14 +30,16 @@ TEST(Contracts, ObservationKeepsIdentityAndUncertainty) {
   target.sequence = 1ULL << 40;
   target.header.frame_id = "fixture_optical";
   target.quality = msg::Observation::METRIC_POSITION;
-  target.estimate.pose.position.z = 2.0;
-  target.estimate.covariance[14] = 0.0025;
+  EXPECT_TRUE(target.estimate.empty());
+  target.estimate.resize(1);
+  target.estimate.front().pose.position.z = 2.0;
+  target.estimate.front().covariance[14] = 0.0025;
   const auto copy = target;
   EXPECT_EQ(copy.sequence, 1ULL << 40);
   EXPECT_EQ(copy.header.frame_id, "fixture_optical");
   EXPECT_EQ(copy.quality, msg::Observation::METRIC_POSITION);
   EXPECT_NE(copy.quality, msg::Observation::METRIC_POSE);
-  EXPECT_DOUBLE_EQ(copy.estimate.covariance[14], 0.0025);
+  EXPECT_DOUBLE_EQ(copy.estimate.front().covariance[14], 0.0025);
 }
 
 TEST(Contracts, UninitializedBoundsAreUnknown) {
