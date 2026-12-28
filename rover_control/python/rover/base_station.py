@@ -3,7 +3,7 @@
     rover-base                                    # gamepad -> rover PC at 10.10.10.5
     rover-base --rover-ip 127.0.0.1 --fake        # local test, scripted input
     rover-base --serial COM5                      # over an RFD900 serial modem
-    rover-base --rover-ip 127.0.0.1 --fake --release   # also clear a latched e-stop
+    rover-base --rover-ip 127.0.0.1 --fake --release   # request release to Idle
     rover-base --rover-ip 127.0.0.1 --fake --mode autonomous   # start in another mode
     rover-base --serial COM9 --show-sent          # print every packet as it goes out
 
@@ -25,6 +25,7 @@ import argparse
 import math
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from . import (ROVER_PC_IP, DEFAULT_BASE_PORT, DEFAULT_ROVER_PORT, DriveCmd, EStopCmd,
@@ -145,7 +146,7 @@ class SentPrinter:
 
     def __call__(self, data: bytes) -> None:
         pkt = decode(data)
-        if pkt is not None and isinstance(pkt.msg, DriveCmd):
+        if pkt is not None and isinstance(pkt.msg, (DriveCmd, Heartbeat)):
             now = time.monotonic()
             if now - self.last_drive < self.period:
                 return
@@ -159,10 +160,36 @@ def do_action(rover, action) -> None:
         print("-> E-STOP")
     elif action == "release":
         rover.release_estop()
-        print("-> e-stop released")
+        print("-> release requested. Verify Idle, then press A for Teleop or X for Autonomous.")
     elif isinstance(action, Mode):
         rover.set_mode(action)
         print(f"-> mode {action.name}")
+
+
+def send_input(rover, linear, angular, actions, selected):
+    """Return the local request. Only the rover decides if it is eligible."""
+    if "estop" in actions:
+        do_action(rover, "estop")
+        return Mode.Idle
+    if "release" in actions:
+        do_action(rover, "release")
+        return Mode.Idle
+    if actions:
+        if len(actions) != 1 or (actions[0] in (Mode.Teleop, Mode.Autonomous)
+                                 and (linear or angular)):
+            print("-> center both sticks and select one mode")
+            do_action(rover, Mode.Idle)
+            return Mode.Idle
+        selected = actions[0]
+        do_action(rover, selected)
+
+    # A quick restart can overlap the receiver's previous Teleop grant.
+    # Do not feed it new stick values before this client requests Teleop.
+    if selected == Mode.Teleop or isinstance(rover, TextClient):
+        rover.drive(linear, angular)
+    else:
+        rover.heartbeat()
+    return selected
 
 
 class TextClient:
@@ -240,6 +267,8 @@ def main(argv=None):
     ap.add_argument("--fake", action="store_true", help="scripted input, no gamepad")
     ap.add_argument("--mode", choices=list(MODES),
                     help="set the rover mode on startup (default with --fake: teleop)")
+    ap.add_argument("--sequence-db", type=Path, default=Path.home() / ".rover" / "sequences.sqlite3",
+                    help="durable per-endpoint sequence reservations (use the same file on restart)")
     ap.add_argument("--release", action="store_true",
                     help="release a latched e-stop on startup (use after Ctrl+C)")
     ap.add_argument("--print-axes", action="store_true", help="debug gamepad mapping")
@@ -262,6 +291,7 @@ def main(argv=None):
         else:
             rover = connect(args.rover_ip, rover_port=args.rover_port,
                             listen_port=args.listen_port, serial=args.serial, baud=args.baud,
+                            sequence_db=args.sequence_db,
                             on_send=SentPrinter() if args.show_sent else None)
     except Exception as exc:   # serial.SerialException, or OSError for a busy UDP port
         if args.serial and "denied" in str(exc).lower():
@@ -280,22 +310,21 @@ def main(argv=None):
     else:
         print(f"Sending to {target} at {SEND_HZ} Hz. Ctrl+C sends E-STOP and quits.")
 
-    if args.release:
-        do_action(rover, "release")
-    start_mode = args.mode or ("teleop" if args.fake else None)
-    if start_mode:
-        do_action(rover, MODES[start_mode])
-
+    last_report = None
     period = 1.0 / SEND_HZ
     last_status = 0.0
     link_was_ok = False
     try:
+        if args.release:
+            do_action(rover, "release")
+        start_mode = args.mode or ("teleop" if args.fake and not args.release else None)
+        selected = MODES[start_mode] if start_mode else Mode.Idle
+        if start_mode:
+            do_action(rover, selected)
         next_tick = time.monotonic()
         while True:
             linear, angular, actions = source.poll()
-            for action in actions:
-                do_action(rover, action)
-            rover.drive(linear, angular)        # also keeps the link alive
+            selected = send_input(rover, linear, angular, actions, selected)
 
             rover.poll()
             now = time.monotonic()
@@ -304,6 +333,13 @@ def main(argv=None):
                 print("<- rover link UP" if link_ok else "<- rover link DOWN (no telemetry)")
                 link_was_ok = link_ok
             t = rover.telemetry()
+            report = (t.estop, t.mode) if t and link_ok else None
+            if report and report != last_report:
+                if t.estop:
+                    print("<- stop latched. Verify before START. Release returns to Idle.")
+                elif t.mode == Mode.Idle:
+                    print("<- Idle. Center sticks and press A for Teleop or X for Autonomous.")
+            last_report = report
             if t and link_ok and now - last_status > 1.0:
                 last_status = now
                 print(f"<- rover mode={t.mode.name} estop={t.estop} "

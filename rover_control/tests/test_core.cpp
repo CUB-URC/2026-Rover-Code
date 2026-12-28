@@ -83,8 +83,11 @@ static void test_controller_teleop_and_watchdog() {
     CHECK(out.led == LedState::Blue);
     out = c.update(0.6);                                 // no packets for 0.6 s
     CHECK(!out.enabled && out.reason == StopReason::LinkLost && out.linear == 0.0f);
-    c.handle_packet({3, DriveCmd{1.0f, 0.0f}}, 0.61);    // link recovers
-    CHECK(c.update(0.62).enabled);
+    c.handle_packet({3, DriveCmd{1.0f, 0.0f}}, 0.61);
+    CHECK(!c.update(0.62).enabled);
+    c.handle_packet({4, SetModeCmd{Mode::Teleop}}, 0.63);
+    c.handle_packet({5, DriveCmd{1.0f, 0.0f}}, 0.64);
+    CHECK(c.update(0.65).enabled);
 }
 
 static void test_controller_clamps_bad_input() {
@@ -92,7 +95,12 @@ static void test_controller_clamps_bad_input() {
     c.handle_packet({1, SetModeCmd{Mode::Teleop}}, 0.0);
     c.handle_packet({2, DriveCmd{7.0f, NAN}}, 0.0);
     auto out = c.update(0.01);
-    CHECK(out.linear == 1.0f && out.angular == 0.0f);
+    CHECK(!out.enabled && out.linear == 0.0f && out.angular == 0.0f);
+    CHECK(out.reason == StopReason::InvalidInput);
+    c.handle_packet({3, SetModeCmd{Mode::Teleop}}, 0.02);
+    c.handle_packet({4, DriveCmd{7.0f, -4.0f}}, 0.03);
+    out = c.update(0.04);
+    CHECK(out.enabled && out.linear == 1.0f && out.angular == -1.0f);
 }
 
 static void test_estop_latches() {
@@ -104,7 +112,7 @@ static void test_estop_latches() {
     CHECK(!out.enabled && out.reason == StopReason::EStop);
     c.handle_packet({4, EStopCmd{false}}, 0.03);
     out = c.update(0.04);
-    CHECK(out.enabled && out.linear == 0.0f);            // command reset on release
+    CHECK(!out.enabled && out.linear == 0.0f && out.angular == 0.0f);
     c.handle_packet({1, EStopCmd{true}}, 0.05);          // stale e-stop still obeyed
     CHECK(c.estopped());
 }
@@ -151,17 +159,22 @@ static void test_client_commands() {
     CHECK(radio.uplink.size() == 1);
     auto pkt = decode(radio.uplink.back());
     CHECK(pkt && pkt->seq == 1);
-    auto* d = std::get_if<DriveCmd>(&pkt->msg);
+    auto* d = pkt ? std::get_if<DriveCmd>(&pkt->msg) : nullptr;
     CHECK(d && near(d->linear, 0.5f) && near(d->angular, -0.25f));
 
     client.drive(NAN, 9.0f);                              // sanitized before sending
-    d = std::get_if<DriveCmd>(&decode(radio.uplink.back())->msg);
+    pkt = decode(radio.uplink.back());
+    d = pkt ? std::get_if<DriveCmd>(&pkt->msg) : nullptr;
     CHECK(d && d->linear == 0.0f && d->angular == 1.0f);
 
     radio.uplink.clear();
     client.estop();                                       // critical: sent 3x
     CHECK(radio.uplink.size() == 3);
-    for (auto& b : radio.uplink) CHECK(std::get_if<EStopCmd>(&decode(b)->msg)->engage);
+    for (const auto& bytes : radio.uplink) {
+        auto request = decode(bytes);
+        const auto* stop = request ? std::get_if<EStopCmd>(&request->msg) : nullptr;
+        CHECK(stop && stop->engage);
+    }
     CHECK(client.stats().packets_sent == 5);
     CHECK(client.last_seq() == 5);
 }
@@ -201,6 +214,11 @@ static void test_client_to_controller_end_to_end() {
     client.drive(0.2f, 0.0f);
     deliver(0.04);
     out = rover.update(0.05);
+    CHECK(!out.enabled && out.linear == 0.0f);
+    client.set_mode(Mode::Teleop);
+    client.drive(0.2f, 0.0f);
+    deliver(0.051);
+    out = rover.update(0.052);
     CHECK(out.enabled && near(out.linear, 0.2f));
 
     radio.downlink.push_back(encode(rover.make_telemetry(1, 24.0f)));

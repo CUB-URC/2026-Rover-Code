@@ -27,6 +27,7 @@ namespace rover {
 struct ClientConfig {
     int critical_repeats = 3;          // e-stop / mode messages are sent this many times
     double telemetry_timeout_s = 1.0;  // no telemetry for this long => link_ok() is false
+    uint16_t initial_seq = 0;          // last reserved sequence before this client
 };
 
 struct ClientStats {

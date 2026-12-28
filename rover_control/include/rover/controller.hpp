@@ -5,9 +5,10 @@
 // fixed rate (e.g. 50 Hz). The returned DriveOutput is what should be published
 // to /drive/cmd_vel (linear.x, angular.z) for the drive team's drive_controller.
 //
-// Safety rules enforced here:
+// Receive-side cache rules. This layer cannot prove source age or physical rest.
 //   * E-stop latches: once engaged, output stays at zero until an explicit release.
-//   * Link loss: if no valid packet arrives within watchdog_timeout_s, output is zero.
+//   * A heartbeat cannot renew intent. Reselect mode after expiry or stop.
+//   * Link loss clears the active mode by default.
 //   * Stale/reordered UDP packets (older sequence numbers) are ignored.
 //   * In Autonomous mode, drive commands from the base station are ignored
 //     (URC does not allow teleoperation during autonomous legs).
@@ -32,11 +33,16 @@ LedState led_for_mode(Mode mode);
 
 struct ControllerConfig {
     double watchdog_timeout_s = 0.5;      // base-station link
-    double autonomy_timeout_s = 0.3;      // autonomy stack must keep publishing
+    double autonomy_timeout_s = 0.15;     // receive-side limit, seconds
     bool stop_on_link_loss_in_autonomy = true;
+    double teleop_timeout_s = 0.15;
+    double autonomy_start_timeout_s = 0.5;  // waiting for first sample only
 };
 
-enum class StopReason : uint8_t { None = 0, EStop = 1, LinkLost = 2, Idle = 3, NoAutonomyCmd = 4 };
+enum class StopReason : uint8_t {
+    None = 0, EStop = 1, LinkLost = 2, Idle = 3, NoAutonomyCmd = 4,
+    NoTeleopCmd = 5, InvalidClock = 6, InvalidInput = 7
+};
 
 // What the rover should do right now. When enabled is false, linear/angular are 0
 // and the drive system should hold still.
@@ -60,7 +66,7 @@ public:
 
     // Returns true if the bytes decoded into a valid, fresh packet.
     bool handle_bytes(const uint8_t* data, std::size_t len, double now_s);
-    // Returns true if the packet was fresh and applied.
+    // True means packet accepted at ingress. Only update() decides eligibility.
     bool handle_packet(const Packet& pkt, double now_s);
 
     // Commands from the onboard autonomy stack (only used in Autonomous mode).
@@ -68,26 +74,39 @@ public:
 
     DriveOutput update(double now_s);
 
+    // Local only. Reset the time origin while preserving the sequence watermark.
+    // Recovery keeps the software stop latched until a subsequent ordered release.
+    bool reset_clock_fault(double now_s);
+    void local_estop();
+    bool clock_fault() const { return clock_fault_; }
+
     // Builds a telemetry packet for the base station.
     Packet make_telemetry(uint16_t seq, float battery_v) const;
 
     bool estopped() const { return estop_; }
     Mode mode() const { return mode_; }
-    bool link_ok(double now_s) const { return !link_wd_.expired(now_s); }
+    bool link_ok(double now_s) const;
     const LinkStats& stats() const { return stats_; }
     const ControllerConfig& config() const { return cfg_; }
 
 private:
-    bool is_fresh(uint16_t seq, double now_s) const;
+    bool is_fresh(uint16_t seq) const;
+    bool advance(double now_s);
+    void hold(StopReason reason);
+    void receive(float linear, float angular, double now_s);
+    double lifetime() const;
 
     ControllerConfig cfg_;
     Watchdog link_wd_;
-    Watchdog autonomy_wd_;
 
     Mode mode_ = Mode::Idle;
     bool estop_ = false;
-    DriveCmd teleop_cmd_{};
-    DriveCmd autonomy_cmd_{};
+    DriveCmd intent_{};
+    bool have_intent_ = false;
+    bool clock_fault_ = false;
+    double last_time_s_ = 0.0;
+    double deadline_s_ = 0.0;
+    StopReason held_for_ = StopReason::Idle;
     bool have_seq_ = false;
     uint16_t last_seq_ = 0;
     DriveOutput last_out_{};

@@ -1,3 +1,5 @@
+> Local review of receive-time expiry only. Keep this branch disconnected from hardware. See [the command lifetime audit](tests/command_lifetime.md) before running any examples. Historical commissioning examples in this guide do not establish that a device profile is approved.
+
 # Rover Commands & States
 
 Quick reference for the command link: the command functions, the programs you can run,
@@ -60,7 +62,7 @@ rover.close()
 **Positive angular means turn left.**
 
 "Sent 3×" means safety-critical commands are repeated in case the radio drops one. Each copy
-has its own sequence number, and repeats are harmless.
+has its own sequence number. A repeated mode while active cannot renew a command.
 
 Without a real link (for tests), pass your own send/receive functions:
 `CommandClient(send=my_send, recv=my_recv)`. See `tests/test_bindings.py`.
@@ -84,8 +86,9 @@ to `/drive/cmd_vel` for the drive team's `drive_controller`.
 | *(none)* | | Real gamepad, sends to the rover PC at `10.10.10.5` |
 | `--rover-ip 127.0.0.1` | `10.10.10.5` | Where the rover is. **Use `127.0.0.1` when both run on your laptop.** |
 | `--fake` | off | No gamepad needed: scripted stick movement, starts in Teleop |
-| `--mode teleop` | Teleop with `--fake`, else none | Put the rover in a mode on startup: `idle`, `teleop`, `autonomous`, `arrived` |
-| `--release` | off | Release a latched e-stop on startup |
+| `--mode teleop` | Teleop with `--fake` unless releasing, else none | Put the rover in a mode on startup: `idle`, `teleop`, `autonomous`, `arrived` |
+| `--release` | off | Request release to Idle. This flag alone never selects a driving mode, even with `--fake`. |
+| `--sequence-db` | `~/.rover/sequences.sqlite3` | Reuse the same local file and radio endpoint across restarts. |
 | `--print-axes` | off | Print raw gamepad axis/button numbers (to check the mapping) |
 | `--serial COM5` | UDP | Send over a serial radio (RFD900) instead of the network |
 | `--baud 57600` | `57600` | Serial radio baud rate |
@@ -159,7 +162,8 @@ LED colours are the historical URC convention. Check them against the 2027 rules
 
 Notes:
 - **Changing mode** clears old stick/autonomy commands, so the rover never carries motion from one mode into another.
-- **The mode survives a link loss.** If the radio drops in Teleop, the rover stops, but it is still in Teleop when the link comes back.
+- **Required link loss revokes the selection.** On a command gap or release, verify Idle and check the source. Center both sticks and press A or X again. Only fresh matching input can enable output. The planner cannot grant itself control.
+- The first autonomy sample has a bounded startup window (500 ms by default). The output stays zero while waiting. Once a sample arrives, the 150 ms command limit applies. Repeating the current mode before expiry never extends either deadline.
 
 ---
 
@@ -169,87 +173,56 @@ About 5 times a second the virtual rover prints the command it would publish to 
 
 ```
 [cmd_vel] linear=+0.40 angular=+0.11 DRIVE                LED=Blue
-[cmd_vel] linear=+0.00 angular=+0.00 STOP(EStop)          LED=Blue
+[cmd_vel] linear=+0.00 angular=+0.00 STOP(EStop)          LED=Off
 ```
 
 | Status | Meaning | How to get out of it |
 |---|---|---|
 | `DRIVE` | Commands are passed through to the drive system | n/a |
-| `STOP(EStop)` | E-stop is latched | `release_estop()`: START button, or restart `rover-base` with `--release` |
-| `STOP(LinkLost)` | No valid packet for 0.5 s (Teleop, or Autonomous by default) | Get the base station sending again. Recovers automatically |
-| `STOP(NoAutonomyCmd)` | In Autonomous, but the autonomy stack hasn't sent a command in 0.3 s | Start the autonomy stack (or `rover-node --demo-autonomy`) |
-| `STOP(Idle)` | Mode is Idle or Arrived, so it holds still on purpose | Switch to Teleop or Autonomous |
-
-When stopped, the output is always exactly zero. When the virtual rover exits it prints
-`link stats: accepted=… corrupt=… stale=…` (packets used / failed the CRC check / arrived out of
-order and were ignored).
+| `STOP(EStop)` | Software stop latched | A newer in-order release resets to held Idle. Reconnect cannot clear it. |
+| `STOP(LinkLost)` | Active selection expired with no valid link | Investigate the loss. Reestablish a qualified session before reselection. |
+| `STOP(NoAutonomyCmd)` | Waiting for or missing a fresh autonomy request | Verify source timing and a new selection after expiry. |
+| `STOP(NoTeleopCmd)` | Waiting for or missing a fresh operator request | Verify source timing and a new selection after expiry. |
+| `STOP(InvalidClock)` | Time moved backwards or became invalid | Verify the local time source, reset the clock fault, then follow stop recovery. |
+| `STOP(InvalidInput)` | A non-finite command reached the controller | Diagnose the source before new selection. |
+| `STOP(Idle)` | Deliberately held | Verify state and authorization. |
 
 ### Which stop wins
 
-If several apply at once, the rover reports the first match:
+A latched software stop has display priority in the controller. The ROS status topic reports a clock fault separately from the stop latch. Time faults remain latched. An active mode is revoked on required link loss or input expiry, whichever is observed first. In a tie, link loss is checked first. Default timeouts let the command expire well before the link. Later heartbeats do not revive the retired mode.
 
-1. **E-stop latched** → `STOP(EStop)` (always wins, in every mode)
-2. Mode is **Teleop**: link lost → `STOP(LinkLost)`, otherwise `DRIVE`
-3. Mode is **Autonomous**: link lost → `STOP(LinkLost)`; no autonomy command → `STOP(NoAutonomyCmd)`; otherwise `DRIVE`
-4. Mode is **Idle** or **Arrived** → `STOP(Idle)`
+## 6. Stop behavior
 
----
+Even a reordered stop request takes effect. An in-order release consumes all prior motion requests. The old sequence watermark survives a period of silence. The version 2 wire cannot prove a new session or a fresh human grant after restart. Do not retry release to work around a mismatch. Independent inhibition and physical verification are still required.
 
-## 6. E-stop rules
+### Base station restarts
 
-- **Latching:** once engaged it stays engaged through reconnects, mode changes and restarts of the base station. Only an explicit release clears it.
-- **Never ignored:** an e-stop is obeyed even if its packet arrives late or out of order.
-- **Release is safe:** releasing resets the drive command to zero, so the rover doesn't jump to the last stick position. The mode is unchanged.
-- **Ctrl+C on the base station** sends an e-stop before exiting.
-- The **physical e-stop** (required by URC) must cut motor power in hardware; this software stop is in addition to it, not instead.
+`rover-base` reserves 128 consecutive sequence numbers at a time in a local SQLite database before sending. After a crash, the next process skips the unused tail. This requires one sender, a stable endpoint (UDP host and port or serial port), and persistent storage. A failed reservation blocks normal sends. Emergency stop requests can still pass the reservation check. Disk latency and transport loss still require measurement.
 
----
+For Python use `connect(..., sequence_db=path)` with the same path on every invocation. Without this option the caller owns the counter via `ClientConfig.initial_seq` (last reserved number, before increment). Keep each forward gap below 32,768 including skipped reservations. Changing machines, changing endpoints, missing state, upgrading a running legacy sender or a longer gap requires a coordinated restart under independent inhibition. Avoid simultaneous senders. The database provides ordering continuity only.
 
-## 7. State diagram
+The binary client sends 9-byte heartbeats instead of 17-byte drive packets until it explicitly selects Teleop, and during Autonomous, Arrived or Idle. This also prevents new stick values from using an old Teleop grant during a fast restart. A mode request is not an acknowledgement. The rover can revoke it independently. The text-only diagnostic still displays stick values.
 
-```
-                      SetMode(Teleop)                    SetMode(Autonomous)
-          ┌────────┐ ───────────────▶ ┌──────────┐ ◀──────────────────▶ ┌──────────────┐
- start ──▶│  IDLE  │                  │  TELEOP  │                      │  AUTONOMOUS  │
-          │ LED off│ ◀─────────────── │ LED blue │                      │   LED red    │
-          └────────┘   SetMode(Idle)  └──────────┘                      └──────┬───────┘
-               ▲                         (any mode can switch to any other)      │ SetMode(Arrived)
-               │                                                                 ▼
-               │                     SetMode(Idle)                       ┌──────────────┐
-               └──────────────────────────────────────────────────────── │   ARRIVED    │
-                                                                         │ LED flashing │
-                                                                         │    green     │
-                                                                         └──────────────┘
+### Clock recovery
 
- Layered on top of ANY mode:
-   E-stop engaged ──▶ STOP(EStop) until EStop(release)
-   No packets 0.5 s ──▶ STOP(LinkLost) until packets resume (Teleop / Autonomous)
+A fault inhibits normal processing. After verifying monotonic time, call `reset_clock_fault(now_s)` on the controller. It discards the link and both motion sources, retains the sequence watermark and latches a stop. Verify the state before a new in-order release, then reselect and provide fresh input. A normal packet cannot reset a clock fault.
+
+## 7. State transitions
+
+```text
+Boot -> Idle -> explicit mode selection -> waiting for matching input
+         ^                                 |
+         |                                 v
+         +------ expiry or revoke ------ eligible while fresh
+Stop -> latched -> in-order release -> Idle
+Invalid clock -> verified clock reset -> latched stop
 ```
 
----
+Idle or Arrived selections disable motion. The link and motion watchdogs are separate. This is a receive-side model. It cannot enforce source deadlines outside the controller.
 
-## 8. Try every state on your laptop
+## 8. Local regression checks
 
-Terminal 1 runs the virtual rover, terminal 2 runs the base station. Stop each with Ctrl+C before the next row.
-
-| To see… | Terminal 1 | Terminal 2 | Expected rover output |
-|---|---|---|---|
-| Idle | `rover-node` | *(nothing yet)* | `STOP(Idle) LED=Off` |
-| Teleop driving | `rover-node` | `rover-base --rover-ip 127.0.0.1 --fake` | `DRIVE LED=Blue`, linear/angular changing |
-| E-stop | *(keep running)* | press **Ctrl+C** | `STOP(EStop)` |
-| E-stop release | *(keep running)* | wait 1 s, then `rover-base --rover-ip 127.0.0.1 --fake --release` | back to `DRIVE` |
-| Link lost | `rover-node` | `rover-base --rover-ip 127.0.0.1 --fake`, then close terminal 2 with the 🗑 icon (no Ctrl+C) | `STOP(LinkLost)` |
-| Autonomous, no autonomy stack | `rover-node` | `rover-base --rover-ip 127.0.0.1 --fake --mode autonomous` | `STOP(NoAutonomyCmd) LED=Red` (sticks ignored) |
-| Autonomous driving | `rover-node --demo-autonomy` | `rover-base --rover-ip 127.0.0.1 --fake --mode autonomous` | `DRIVE LED=Red`, `linear=+0.30` |
-| Arrived | `rover-node` | `rover-base --rover-ip 127.0.0.1 --fake --mode arrived` | `STOP(Idle) LED=FlashingGreen` |
-| Back to Idle | `rover-node` | `rover-base --rover-ip 127.0.0.1 --fake --mode idle` | `STOP(Idle) LED=Off` |
-
-The base-station terminal prints what it sent (`-> mode Teleop`), when the link comes up or
-goes down, and about once a second what the rover reports
-(`<- rover mode=Teleop estop=False linear=+0.40 angular=+0.11`).
-
-After an e-stop, wait about 1 second before restarting `rover-base`. The rover only accepts a
-"fresh start" from a base station after the old link has timed out.
+Run the [standalone audit](tests/command_lifetime.md) and CTest in a disconnected environment. With the local Python binding built, run `python tests/show_transport_limit.py`. The late fixture demonstrates why this branch still cannot be deployed. The test uses in-memory queues. The Python binding tests restrict UDP endpoints to loopback.
 
 ---
 
@@ -279,7 +252,9 @@ a function to `CommandClient`, its binding in `python/bindings.cpp`, and tests.
 | Virtual rover loop | 50 Hz | `CONTROL_HZ` in `rover_node.py` |
 | Telemetry rate | 5 Hz | `TELEMETRY_HZ` in `rover_node.py` |
 | Link-loss timeout (rover) | 0.5 s | `rover-node --timeout` / `ControllerConfig.watchdog_timeout_s` |
-| Autonomy command timeout | 0.3 s | `ControllerConfig.autonomy_timeout_s` |
+| Teleop command timeout | 0.15 s | `ControllerConfig.teleop_timeout_s` |
+| First autonomy sample window | 0.5 s | `ControllerConfig.autonomy_start_timeout_s` |
+| Autonomy command timeout | 0.15 s | `ControllerConfig.autonomy_timeout_s` |
 | Telemetry timeout (`link_ok`) | 1.0 s | `ClientConfig.telemetry_timeout_s` |
 | Critical-command repeats | 3 | `ClientConfig.critical_repeats` |
 | Stick deadband / expo / turn scale | 8% / 0.3 / 70% | `DEADBAND`, `EXPO`, `TURN_SCALE` in `base_station.py` |

@@ -48,7 +48,10 @@ PYBIND11_MODULE(_core, m) {
         .value("EStop", StopReason::EStop)
         .value("LinkLost", StopReason::LinkLost)
         .value("Idle", StopReason::Idle)
-        .value("NoAutonomyCmd", StopReason::NoAutonomyCmd);
+        .value("NoAutonomyCmd", StopReason::NoAutonomyCmd)
+        .value("NoTeleopCmd", StopReason::NoTeleopCmd)
+        .value("InvalidClock", StopReason::InvalidClock)
+        .value("InvalidInput", StopReason::InvalidInput);
 
     // ---- messages ------------------------------------------------------------
     py::class_<Heartbeat>(m, "Heartbeat")
@@ -133,7 +136,9 @@ PYBIND11_MODULE(_core, m) {
     py::class_<ControllerConfig>(m, "ControllerConfig")
         .def(py::init<>())
         .def_readwrite("watchdog_timeout_s", &ControllerConfig::watchdog_timeout_s)
+        .def_readwrite("teleop_timeout_s", &ControllerConfig::teleop_timeout_s)
         .def_readwrite("autonomy_timeout_s", &ControllerConfig::autonomy_timeout_s)
+        .def_readwrite("autonomy_start_timeout_s", &ControllerConfig::autonomy_start_timeout_s)
         .def_readwrite("stop_on_link_loss_in_autonomy",
                        &ControllerConfig::stop_on_link_loss_in_autonomy);
 
@@ -159,6 +164,9 @@ PYBIND11_MODULE(_core, m) {
         .def("set_autonomy_command", &RoverController::set_autonomy_command,
              py::arg("linear"), py::arg("angular"), py::arg("now_s"))
         .def("update", &RoverController::update, py::arg("now_s"))
+        .def("local_estop", &RoverController::local_estop)
+        .def("reset_clock_fault", &RoverController::reset_clock_fault, py::arg("now_s"))
+        .def_property_readonly("clock_fault", &RoverController::clock_fault)
         .def("make_telemetry", &RoverController::make_telemetry, py::arg("seq"),
              py::arg("battery_v") = 0.0f)
         .def("link_ok", &RoverController::link_ok, py::arg("now_s"))
@@ -172,6 +180,7 @@ PYBIND11_MODULE(_core, m) {
     // ---- command client (base station) -------------------------------------------
     py::class_<ClientConfig>(m, "ClientConfig")
         .def(py::init<>())
+        .def_readwrite("initial_seq", &ClientConfig::initial_seq)
         .def_readwrite("critical_repeats", &ClientConfig::critical_repeats)
         .def_readwrite("telemetry_timeout_s", &ClientConfig::telemetry_timeout_s);
 

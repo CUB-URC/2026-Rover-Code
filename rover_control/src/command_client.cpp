@@ -8,7 +8,7 @@
 namespace rover {
 
 CommandClient::CommandClient(SendFn send, RecvFn recv, ClientConfig cfg)
-    : send_(std::move(send)), recv_(std::move(recv)), cfg_(cfg) {}
+    : send_(std::move(send)), recv_(std::move(recv)), cfg_(cfg), seq_(cfg.initial_seq) {}
 
 double CommandClient::now() {
     using namespace std::chrono;

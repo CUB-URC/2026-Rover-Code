@@ -1,5 +1,7 @@
 # rover_control — CU Rover command link
 
+> Local receive-time policy proposal for review. Keep the controller and bridge disconnected from hardware. The current packet format cannot establish command age at its source. See [the audit](tests/command_lifetime.md).
+
 The **commands side** of the rover's radio link: everything that gets commands from the base
 station to the rover safely, and status back. A **C++17 core** built with **CMake**, exposed to
 **Python** with **pybind11**. (Video is a separate project.)
@@ -123,21 +125,16 @@ documented below; keep it that way and keep this README with the code. Station I
 
 Ctrl+C on the base station sends an e-stop before exiting.
 
-## Safety behaviour (read this before driving real hardware)
+## Receive-side behavior under review
 
-- **E-stop latches.** Output stays at zero until an explicit release, and the command is reset on release.
-  An e-stop is honoured even if its packet arrives out of order.
-- **Link-loss watchdog.** No valid packet for 0.5 s (`--timeout`) → output zero. Drive commands are
-  sent at 20 Hz, so ~10 lost packets in a row trips it. The drive team's `drive_controller` has its
-  own command timeout as a second layer.
-- **Stale/corrupt packets dropped** via sequence numbers (wrap-safe) and CRC-16.
-- **Autonomous mode ignores base-station drive commands** — URC prohibits teleop during autonomy.
-  The nav stack drives through `set_autonomy_command()` and must keep publishing (0.3 s timeout).
-- **Bad values can't cause motion:** every drive value is clamped to ±1 and NaN becomes 0, on both ends.
-- **Speed caps and acceleration limits** belong to the drive team's `drive_controller` (YAML config).
+* A software stop latches immediately, even out of order. A new in-order release returns to held Idle, clears both sources and requires a new mode selection followed by fresh input.
+* The default input timeout is 150 ms for both sources. The first teleop input has the same limit. The first autonomy input gets a separate 500 ms startup window with output held at zero. Heartbeats and same-mode repeats cannot extend an active command. Expiry discards the request and selection. Accepted packets have to be ordered, including across a reconnect.
+* The default link watchdog is 500 ms. A motion timeout can occur first. By default, link loss revokes an active mode. The existing opt-out for onboard autonomy remains separate and unqualified. Do not use it to infer permission to continue.
+* Only the active source can supply a command. A non-finite pair at the controller is rejected as a unit. Finite values are clamped to ±1. The sender's own input shaping must be assessed separately. Never derive physical motion from a software output.
+* Time must be nonnegative, finite and monotonic. A time fault requires a verified clock reset, then release from a latched stop. The base station reserves sequence blocks across restarts. See [restart constraints](COMMANDS.md#base-station-restarts). A missing or untrusted session must stay inhibited. The current sequence format cannot establish source identity or distinguish every restart.
+* Transport delays before receipt are still invisible to this controller. With an in-memory queue, a delayed mode and command can still be accepted as new. See `tests/show_transport_limit.py`. The approved authority, source deadline, session, restart, local hardware timeout and independent physical stop are separate integration requirements.
 
-Software stops are *not* a substitute for the physical e-stop/kill switch the URC rules require —
-that must cut motor power in hardware.
+The [2027 rules and clarifications](https://urc.marssociety.org/home/requirements-guidelines) govern the independent physical stop. Keep this change off hardware until qualified subsystem owners review the entire stop path and the remaining transport gaps.
 
 ## URC notes to verify against the current rules
 
