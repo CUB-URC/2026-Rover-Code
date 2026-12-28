@@ -56,6 +56,27 @@ class Publication(unittest.TestCase):
         self.result(self.node.debug_pub)
         self.assertEqual(self.status(), 'processed')
 
+    def test_first_equal_score_wins_without_debug(self):
+        self.node.debug_pub.get_subscription_count.return_value = 0
+        self.node.model.return_value = [Obj(boxes=[box(0), box(1)])]
+        self.process()
+        best = self.result(self.node.best_detection_pub)
+        self.assertEqual(best.results[0].hypothesis.class_id, 'hammer')
+        self.node.bridge.cv2_to_imgmsg.assert_not_called()
+
+    def test_attempt_counts_failures_but_not_stride_skips(self):
+        self.process()
+        self.node.model = None
+        for _ in range(3):
+            self.process()
+        reports = self.node.status_pub.publish.call_args_list
+        self.assertEqual(len(reports), 2)
+        for i, call in enumerate(reports, start=1):
+            status = call.args[0].status[0]
+            self.assertEqual({v.key: v.value for v in status.values},
+                             {'attempt': str(i), 'stride': '3'})
+        self.assertEqual(self.node.best_detection_pub.publish.call_count, 1)
+
     def test_default_model_class_order(self):
         self.node.declare_parameter = lambda name, value: Obj(value=value)
         YoloNode._setup_parameters(self.node)

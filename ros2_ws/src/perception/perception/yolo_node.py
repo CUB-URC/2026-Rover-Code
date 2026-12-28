@@ -8,7 +8,7 @@ from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithP
 from cv_bridge import CvBridge
 
 import cv2
-from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 
 try:
     from ultralytics import YOLO
@@ -99,6 +99,12 @@ class YoloNode(Node):
         status.name = "perception/yolo"
         status.level = code
         status.message = reason
+        # Count attempted frames, including failed inference. Gaps expose lost
+        # diagnostics separately from intentionally skipped input callbacks.
+        status.values = [
+            KeyValue(key="attempt", value=str(self.frame_count // self.process_every_n)),
+            KeyValue(key="stride", value=str(self.process_every_n)),
+        ]
         msg.status.append(status)
         self.status_pub.publish(msg)
 
@@ -120,7 +126,9 @@ class YoloNode(Node):
 
         detections = Detection2DArray()
         detections.header = msg.header
-        debug_boxes = []
+        best = None
+        best_score = -1.0
+        debug_boxes = [] if self.debug_pub.get_subscription_count() else None
         try:
             image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
             result = self.model(
@@ -153,7 +161,10 @@ class YoloNode(Node):
                 pred.hypothesis.score = conf
                 det.results.append(pred)
                 detections.detections.append(det)
-                debug_boxes.append((int(x1), int(y1), int(x2), int(y2), label, conf))
+                if conf > best_score:
+                    best, best_score = det, conf
+                if debug_boxes is not None:
+                    debug_boxes.append((int(x1), int(y1), int(x2), int(y2), label, conf))
         except Exception as err:
             self._report(msg.header, DiagnosticStatus.ERROR, "invalid_result")
             self.get_logger().error(f"Detection failed: {err}", throttle_duration_sec=5.0)
@@ -162,10 +173,9 @@ class YoloNode(Node):
         # One authoritative publication attempt. An empty array means healthy inference.
         self.detections_pub.publish(detections)
         self._report(msg.header, DiagnosticStatus.OK, "processed")
-        if detections.detections:
-            best = max(detections.detections, key=lambda d: d.results[0].hypothesis.score)
+        if best is not None:
             self.best_detection_pub.publish(best)
-        if not self.debug_pub.get_subscription_count():
+        if debug_boxes is None:
             return
         try:
             debug = image.copy()
