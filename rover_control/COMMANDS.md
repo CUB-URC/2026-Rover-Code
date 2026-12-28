@@ -201,6 +201,8 @@ Even a reordered stop request takes effect. An in-order release consumes all pri
 
 For Python use `connect(..., sequence_db=path)` with the same path on every invocation. Without this option the caller owns the counter via `ClientConfig.initial_seq` (last reserved number, before increment). Keep each forward gap below 32,768 including skipped reservations. Changing machines, changing endpoints, missing state, upgrading a running legacy sender or a longer gap requires a coordinated restart under independent inhibition. Avoid simultaneous senders. The database provides ordering continuity only.
 
+The binary client sends 9-byte heartbeats instead of 17-byte drive packets until it explicitly selects Teleop, and during Autonomous, Arrived or Idle. This also prevents new stick values from using an old Teleop grant during a fast restart. A mode request is not an acknowledgement. The rover can revoke it independently. The text-only diagnostic still displays stick values.
+
 ### Clock recovery
 
 A fault inhibits normal processing. After verifying monotonic time, call `reset_clock_fault(now_s)` on the controller. It discards the link and both motion sources, retains the sequence watermark and latches a stop. Verify the state before a new in-order release, then reselect and provide fresh input. A normal packet cannot reset a clock fault.

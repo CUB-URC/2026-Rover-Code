@@ -146,7 +146,7 @@ class SentPrinter:
 
     def __call__(self, data: bytes) -> None:
         pkt = decode(data)
-        if pkt is not None and isinstance(pkt.msg, DriveCmd):
+        if pkt is not None and isinstance(pkt.msg, (DriveCmd, Heartbeat)):
             now = time.monotonic()
             if now - self.last_drive < self.period:
                 return
@@ -166,22 +166,30 @@ def do_action(rover, action) -> None:
         print(f"-> mode {action.name}")
 
 
-def send_input(rover, linear, angular, actions):
-    """Stop wins a poll. Release alone cannot restore an old selection."""
+def send_input(rover, linear, angular, actions, selected):
+    """Return the local request. Only the rover decides if it is eligible."""
     if "estop" in actions:
         do_action(rover, "estop")
-        return
+        return Mode.Idle
     if "release" in actions:
         do_action(rover, "release")
-        return
+        return Mode.Idle
     if actions:
         if len(actions) != 1 or (actions[0] in (Mode.Teleop, Mode.Autonomous)
                                  and (linear or angular)):
             print("-> center both sticks and select one mode")
             do_action(rover, Mode.Idle)
-            return
-        do_action(rover, actions[0])
-    rover.drive(linear, angular)
+            return Mode.Idle
+        selected = actions[0]
+        do_action(rover, selected)
+
+    # A quick restart can overlap the receiver's previous Teleop grant.
+    # Do not feed it new stick values before this client requests Teleop.
+    if selected == Mode.Teleop or isinstance(rover, TextClient):
+        rover.drive(linear, angular)
+    else:
+        rover.heartbeat()
+    return selected
 
 
 class TextClient:
@@ -310,12 +318,13 @@ def main(argv=None):
         if args.release:
             do_action(rover, "release")
         start_mode = args.mode or ("teleop" if args.fake and not args.release else None)
+        selected = MODES[start_mode] if start_mode else Mode.Idle
         if start_mode:
-            do_action(rover, MODES[start_mode])
+            do_action(rover, selected)
         next_tick = time.monotonic()
         while True:
             linear, angular, actions = source.poll()
-            send_input(rover, linear, angular, actions)
+            selected = send_input(rover, linear, angular, actions, selected)
 
             rover.poll()
             now = time.monotonic()

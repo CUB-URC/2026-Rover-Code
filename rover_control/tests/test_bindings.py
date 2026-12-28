@@ -332,20 +332,21 @@ def test_base_station_restart_reserves_sequences(tmp_path, monkeypatch):
     assert 0 < second.last_seq - first.last_seq < 128
     assert not receiver.handle_bytes(old_release, 0.7)
     assert receiver.estopped
-    send_input(second, 0.4, 0.0, ["release", Mode.Teleop])
+    selected = send_input(second, 0.4, 0.0, ["release", Mode.Teleop], Mode.Idle)
+    assert selected == Mode.Idle
     assert not deliver(0.71).enabled
     assert not receiver.estopped and receiver.mode == Mode.Idle
-    send_input(second, 0.0, 0.0, [Mode.Teleop])
-    send_input(second, 0.5, 0.0, [])
+    selected = send_input(second, 0.0, 0.0, [Mode.Teleop], selected)
+    selected = send_input(second, 0.5, 0.0, [], selected)
     assert deliver(0.72).enabled
-    send_input(second, 0.5, 0.0, [])
+    selected = send_input(second, 0.5, 0.0, [], selected)
     assert not deliver(0.93).enabled
-    send_input(second, 0.5, 0.0, [Mode.Teleop])
+    selected = send_input(second, 0.5, 0.0, [Mode.Teleop], selected)
     assert not deliver(0.94).enabled
-    send_input(second, 0.0, 0.0, [Mode.Teleop])
-    send_input(second, 0.5, 0.0, [])
+    selected = send_input(second, 0.0, 0.0, [Mode.Teleop], selected)
+    selected = send_input(second, 0.5, 0.0, [], selected)
     assert deliver(0.95).enabled
-    send_input(second, 0.0, 0.0, ["release", "estop"])
+    selected = send_input(second, 0.0, 0.0, ["release", "estop"], selected)
     assert not deliver(0.96).enabled and receiver.estopped
 
 
@@ -448,6 +449,24 @@ def test_cli_release_waits_for_deliberate_selection(tmp_path, monkeypatch):
     released = run("--release")
     assert released[0].seq > original[-1].seq
     assert isinstance(released[0].msg, EStopCmd) and not released[0].msg.engage
-    assert not any(isinstance(p.msg, SetModeCmd) for p in released)
+    assert not any(isinstance(p.msg, (SetModeCmd, DriveCmd)) for p in released)
+    assert any(isinstance(p.msg, rover.Heartbeat) for p in released)
     armed = run("--release", "--mode", "autonomous")
     assert any(isinstance(p.msg, SetModeCmd) and p.msg.mode == Mode.Autonomous for p in armed)
+    assert not any(isinstance(p.msg, DriveCmd) for p in armed)
+
+
+def test_fast_restart_cannot_extend_previous_teleop_grant():
+    from rover.base_station import send_input
+    radio = FakeLink()
+    client = CommandClient(radio.send, radio.recv)
+    receiver = RoverController()
+    receiver.handle_packet(Packet(65535, SetModeCmd(Mode.Teleop)), 0.0)
+    receiver.handle_packet(Packet(0, DriveCmd(0.25, 0.0)), 0.0)
+    selected = send_input(client, 0.9, 0.5, [], Mode.Idle)
+    assert selected == Mode.Idle
+    assert len(radio.sent) == 1 and isinstance(decode(radio.sent[0]).msg, rover.Heartbeat)
+    assert len(radio.sent[0]) == 9
+    assert receiver.handle_bytes(radio.sent[0], 0.12)
+    assert receiver.update(0.13).linear == 0.25
+    assert not receiver.update(0.15).enabled
