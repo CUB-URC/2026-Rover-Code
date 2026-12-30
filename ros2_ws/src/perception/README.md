@@ -17,7 +17,7 @@ pip install -r ros2_ws/src/perception/requirements.txt
 
 Install ROS2 apt deps (if missing):
 ```bash
-sudo apt install ros-humble-usb-cam ros-humble-vision-msgs
+sudo apt install ros-humble-usb-cam ros-humble-vision-msgs ros-humble-diagnostic-msgs
 ```
 
 ### Build
@@ -77,7 +77,7 @@ Detects ArUco markers in a camera image, estimates their 6-DOF pose, broadcasts 
 
 ### `yolo_node`
 
-Runs live YOLO inference on a camera image stream. Detects the 3 required objects (hammer, mallet, bottle) and publishes bounding boxes.
+Runs YOLO on camera images and publishes boxes for the classes supported by the loaded model.
 
 **Subscribes to:**
 | Topic | Type | Notes |
@@ -88,15 +88,23 @@ Runs live YOLO inference on a camera image stream. Detects the 3 required object
 | Topic | Type | Notes |
 |---|---|---|
 | `perception/yolo_debug` | `sensor_msgs/Image` | annotated debug image |
-| `perception/detections` | `vision_msgs/Detection2DArray` | all detections in this frame |
-| `mission/object_detection` | `vision_msgs/Detection2D` | highest-confidence detection only |
+| `perception/detections` | `vision_msgs/Detection2DArray` | all detections on a healthy processed frame, including an empty list |
+| `mission/object_detection` | `vision_msgs/Detection2D` | highest confidence for display, absent on an empty frame |
+| `perception/yolo_status` | `diagnostic_msgs/DiagnosticArray` | processing result or explicit error for a processed input |
 
 **Parameters:**
 | Parameter | Default | Notes |
 |---|---|---|
 | `model_path` | — | **required** — absolute path to `.onnx` or `.pt` model |
 | `confidence_threshold` | `0.5` |  |
-| `class_names` | `["hammer", "mallet", "bottle"]` | must match order in Roboflow `data.yaml` |
+| `class_names` | `["hammer", "mallet", "bottle"]` | match the model’s class order. Set a single label for a single-class model |
+| `process_every_n` | `3` | process every nth delivered image, starting at n. Use 1 only after profiling |
+
+The detector preserves the input stamp and optical frame. Boxes use full input pixels, even on the half-size debug view. Raw image and debug queues use best effort and depth 1. Debug rendering runs only with an active subscriber. Model errors, invalid output, missing frame IDs and unset stamps produce an error status and no array. Skipped input frames produce neither event. Match health and detections by header. Consumers need independent expiry for dropped messages or camera loss. A best box is never a verified 3D goal.
+
+Treat `mission/object_detection` as a display hint. A subscriber that caches the last box can display it indefinitely. For a current-frame overlay, use the stamped array and matching OK status. Clear the overlay on an empty array, error, unmatched frame or expiry. Never carry a box into a newer image, even on a skipped frame. With depth-one queues, silence cannot distinguish a skip, a dropped result and a stalled source. Enforce a local deadline even when no callbacks arrive. Each status includes `attempt` (one-based count of processed frames including errors) and `stride` (input callbacks per attempt). Gaps in attempt numbers reveal missed reports within one node run. Reset tracking on restart. These counters cannot detect upstream camera loss or prove a matching array arrived.
+
+The detector rejects the entire frame if any box is malformed. A partial result would otherwise look complete. The checked-in hammer model does not establish support for mallets or bottles. Check the actual class IDs against the export and supply the corresponding ordered `class_names` before use.
 
 **Models** live in `perception/models/<class_name>/best.onnx`. Export from Roboflow as ONNX for Jetson deployment (avoids full PyTorch).
 
@@ -246,3 +254,14 @@ ros2 run perception yolo_node --ros-args \
 
 ### Deployment
 - [ ] add `requirements.txt` install to `orin.Dockerfile` and `nano.Dockerfile`
+
+## Publication checks
+
+Use a standalone, hardware-free Humble environment with the patched perception package built and sourced. No live network, actuators or field drivers should be available. From the repository root, run
+
+```sh
+python3 -m pytest -q ros2_ws/src/perception/test/test_yolo_publication.py
+ROS_DOMAIN_ID=72 ROS_LOCALHOST_ONLY=1 python3 tools/rover_lab/check_yolo_delivery.py
+```
+
+The second test passes twelve synthetic images through a local ROS publisher and exercises real message conversion and delivery. It injects model outputs, missing-model status and an exception. The expected error log comes from that exception. Verify model loading, names, camera timing and performance with the reviewed weights and onboard build separately.

@@ -1,3 +1,4 @@
+"""Stamp-preserving YOLO observations. The best box is for display only."""
 import os
 import rclpy
 from rclpy.node import Node
@@ -7,7 +8,7 @@ from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithP
 from cv_bridge import CvBridge
 
 import cv2
-import numpy as np
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 
 try:
     from ultralytics import YOLO
@@ -17,204 +18,181 @@ except ImportError:
 
 
 class YoloNode(Node):
+    """Observe camera frames with a configured local detector."""
+
     def __init__(self):
         super().__init__("yolo_node")
 
         # --- STATE ---
-        self.model = None # one at a time
-        self.bridge = CvBridge() # convert ROS img <-> CV format
+        self.model = None
+        self.bridge = CvBridge()
 
         self._setup_parameters()
         self._setup_subscriptions()
         self._setup_publishers()
-        self._load_model()
+        try:
+            self._load_model()
+        except Exception as err:
+            self.model = None
+            self.get_logger().error(f"Unable to load detector: {err}")
 
         self.frame_count = 0
 
-        # 1. Create the high-speed, drop-old-frames profile
-        qos_profile = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1
-        )
-
-        # 2. Apply it to the subscriber
-        self.subscription = self.create_subscription(
-            Image,
-            "/image", 
-            self.listener_callback,
-            qos_profile=qos_profile
-        )
-
-        # 3. Apply it to the publisher (This stops the network choking!)
-        self.debug_pub = self.create_publisher(
-            Image, 
-            "perception/yolo_debug", 
-            qos_profile=qos_profile
-        )
-    
     def _setup_parameters(self):
-        self.model_path = os.path.expanduser(self.declare_parameter("model_path", "").get_parameter_value().string_value)
-        self.confidence_threshold = self.declare_parameter("confidence_threshold", 0.5).get_parameter_value().double_value
-        self.class_names = self.declare_parameter("class_names", ["hammer", "mallet", "bottle"]).get_parameter_value().string_array_value
+        self.model_path = os.path.expanduser(self.declare_parameter("model_path", "").value)
+        self.confidence_threshold = self.declare_parameter("confidence_threshold", 0.5).value
+        self.class_names = self.declare_parameter(
+            "class_names", ["hammer", "mallet", "bottle"]
+        ).value
+        self.process_every_n = self.declare_parameter("process_every_n", 3).value
+        if type(self.process_every_n) is not int or self.process_every_n < 1:
+            raise ValueError("process_every_n must be a positive integer")
+        if (not 0.0 <= self.confidence_threshold <= 1.0 or not self.class_names
+                or any(not x.strip() for x in self.class_names)
+                or len(self.class_names) != len(set(self.class_names))):
+            raise ValueError("Invalid confidence threshold or class list")
 
     def _load_model(self):
         if not ULTRALYTICS_AVAILABLE:
-            self.get_logger().warn("ultralytics not installed — YOLO inference disabled. run: pip install ultralytics")
+            self.get_logger().warn("ultralytics missing. YOLO inference disabled.")
             return
-        
+
         if not self.model_path:
-            self.get_logger().warn("no model_path set — YOLO inference disabled. pass via: -p model_path:=/abs/path/model.onnx")
+            self.get_logger().warn("no model_path set. YOLO inference disabled.")
             return
-        
+
         if not os.path.exists(self.model_path):
-            self.get_logger().warn(f"model file not found: {self.model_path} — YOLO inference disabled")
+            self.get_logger().warn(f"model missing: {self.model_path}")
             return
-        
+
         self.model = YOLO(self.model_path)
         self.get_logger().info(f"YOLO model loaded from: {self.model_path}")
 
     def _setup_subscriptions(self):
-
-        # --- QOS PROFILE ---
-        # ZED uses "Best Effort" (UDP ish) transmission. we must match it
-        qos = QoSProfile(
+        self.image_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
-            depth=10,
+            depth=1,
         )
-
         self.subscription = self.create_subscription(
-            Image,
-            "/image", # remap at launch
-            self.listener_callback,
-            qos_profile=qos
+            Image, "/image", self.listener_callback, qos_profile=self.image_qos
         )
 
     def _setup_publishers(self):
-        
-        self.debug_pub = self.create_publisher(Image, "perception/yolo_debug", 10)
-
+        self.debug_pub = self.create_publisher(
+            Image, "perception/yolo_debug", qos_profile=self.image_qos
+        )
         self.detections_pub = self.create_publisher(
-            Detection2DArray,
-            "perception/detections",
-            10
+            Detection2DArray, "perception/detections", 1
+        )
+        self.best_detection_pub = self.create_publisher(
+            Detection2D, "mission/object_detection", 1
+        )
+        self.status_pub = self.create_publisher(
+            DiagnosticArray, "perception/yolo_status", 1
         )
 
-        # publish highest confidence detection to  mission/object_detection (req: only highlight one object)
-        self.best_detection_pub = self.create_publisher(
-            Detection2D,
-            "mission/object_detection",
-            10
-        )
-    
+    def _report(self, header, code, reason):
+        msg = DiagnosticArray()
+        msg.header = header
+        status = DiagnosticStatus()
+        status.name = "perception/yolo"
+        status.level = code
+        status.message = reason
+        # Count attempted frames, including failed inference. Gaps expose lost
+        # diagnostics separately from intentionally skipped input callbacks.
+        status.values = [
+            KeyValue(key="attempt", value=str(self.frame_count // self.process_every_n)),
+            KeyValue(key="stride", value=str(self.process_every_n)),
+        ]
+        msg.status.append(status)
+        self.status_pub.publish(msg)
+
     def listener_callback(self, msg):
-        # THROTTLE: Only process every 3rd frame
+        """Preserve the existing processing stride. A skipped frame has no result."""
         self.frame_count += 1
-        if self.frame_count % 3 != 0:
+        if self.frame_count % self.process_every_n:
+            return
+        if self.model is None:
+            self._report(msg.header, DiagnosticStatus.ERROR, "model_unavailable")
+            return
+        if not msg.header.frame_id or not msg.header.frame_id.strip():
+            self._report(msg.header, DiagnosticStatus.ERROR, "missing_frame")
+            return
+        stamp = msg.header.stamp
+        if stamp.sec < 0 or stamp.nanosec >= 1_000_000_000 or not (stamp.sec or stamp.nanosec):
+            self._report(msg.header, DiagnosticStatus.ERROR, "missing_stamp")
             return
 
+        detections = Detection2DArray()
+        detections.header = msg.header
+        best = None
+        best_score = -1.0
+        debug_boxes = [] if self.debug_pub.get_subscription_count() else None
         try:
-            cv_image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
-
-            # Let YOLO internally resize for inference speed
-            results = self.model(cv_image, imgsz=640, conf=self.confidence_threshold, verbose=False)
-            res = results[0]
-
-            # 2. create the detection image array
-            detection_arr = Detection2DArray()
-            detection_arr.header.stamp = msg.header.stamp
-            detection_arr.header.frame_id = msg.header.frame_id
-
-            best_detection = None
-            best_confidence = 0.0
-
-            # 3. loop thru bounding boxes in the result
-            for box in res.boxes:
-                # 3.1 set the current confidence level and class params
-                conf = float(box.conf[0]) # 1-element tensor
-                cls_idx = int(box.cls[0])
-                cls_name = (
-                    self.class_names[cls_idx]
-                    if cls_idx < len(self.class_names)
-                    else str(cls_idx)
-                )
-
-                # 3.2 extract coordinates and calculate center, width, height
-                x1, y1, x2, y2 = map(int, box.xyxy[0]) # bounding box pixel coordinates
-            
-                cx = float((x1 + x2) / 2)
-                cy = float((y1 + y2) / 2)
-                w = float(x2 - x1)
-                h = float(y2 - y1)
-
-                # 3.3 create detection image, set bbox params
-                det = Detection2D() 
-                det.header.stamp = msg.header.stamp
-                det.bbox.center.position.x = cx
-                det.bbox.center.position.y = cy
-                det.bbox.size_x = w
-                det.bbox.size_y = h
-                
-                # 3.4 create object prediction, set class id and score to current class name and confidence lvl
+            image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            result = self.model(
+                image, imgsz=640, conf=self.confidence_threshold, verbose=False
+            )[0]
+            height, width = image.shape[:2]
+            # Transfer once per frame rather than synchronizing each box scalar.
+            boxes = result.boxes
+            if hasattr(boxes, "cpu"):
+                boxes = boxes.cpu().numpy()
+            for box in boxes:
+                conf = float(box.conf[0])
+                raw_class = float(box.cls[0])
+                if not (0 <= conf <= 1 and raw_class.is_integer()
+                        and 0 <= raw_class < len(self.class_names)):
+                    raise ValueError("bad score or unmapped class")
+                label = self.class_names[int(raw_class)]
+                x1, y1, x2, y2 = map(float, box.xyxy[0])
+                if not (label.strip() and 0 <= x1 < x2 <= width
+                        and 0 <= y1 < y2 <= height):
+                    raise ValueError("invalid label or image coordinates")
+                det = Detection2D()
+                det.header = msg.header
+                det.bbox.center.position.x = (x1 + x2) / 2
+                det.bbox.center.position.y = (y1 + y2) / 2
+                det.bbox.size_x = x2 - x1
+                det.bbox.size_y = y2 - y1
                 pred = ObjectHypothesisWithPose()
-                pred.hypothesis.class_id = cls_name
+                pred.hypothesis.class_id = label
                 pred.hypothesis.score = conf
-                det.results.append(pred)  # append before adding det to array
+                det.results.append(pred)
+                detections.detections.append(det)
+                if conf > best_score:
+                    best, best_score = det, conf
+                if debug_boxes is not None:
+                    debug_boxes.append((int(x1), int(y1), int(x2), int(y2), label, conf))
+        except Exception as err:
+            self._report(msg.header, DiagnosticStatus.ERROR, "invalid_result")
+            self.get_logger().error(f"Detection failed: {err}", throttle_duration_sec=5.0)
+            return
 
-                detection_arr.detections.append(det)
+        # One authoritative publication attempt. An empty array means healthy inference.
+        self.detections_pub.publish(detections)
+        self._report(msg.header, DiagnosticStatus.OK, "processed")
+        if best is not None:
+            self.best_detection_pub.publish(best)
+        if debug_boxes is None:
+            return
+        try:
+            debug = image.copy()
+            for x1, y1, x2, y2, label, conf in debug_boxes:
+                cv2.rectangle(debug, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(debug, f"{label} {conf:.2f}", (x1, max(12, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            small = cv2.resize(debug, (0, 0), fx=0.5, fy=0.5)
+            frame = self.bridge.cv2_to_imgmsg(small, "bgr8")
+            frame.header = msg.header
+            self.debug_pub.publish(frame)
+        except Exception as err:
+            self.get_logger().warn(f"Debug view failed: {err}", throttle_duration_sec=5.0)
 
-                # 3.5 update best detection if current confidence is greater than previous
-                if conf > best_confidence:
-                    best_confidence = conf
-                    best_detection = det
-
-                # 3.6 draw on debug image
-                color = (0, 255, 0)
-                cv2.rectangle(cv_image, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(
-                    cv_image,
-                    f"{cls_name} {conf:.2f}",
-                    (x1, y1 - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6, color, 2
-                )
-
-            # Plot the boxes using Ultralytics' built-in C++ optimized plotter
-            # Create a copy of the image to draw on
-            debug_image = cv_image.copy()
-
-            # Loop through every detected object
-            for box in res.boxes:
-                # 1. Get the bounding box coordinates (x_min, y_min, x_max, y_max)
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-                
-                # 2. Draw the GREEN rectangle (B, G, R) -> (0, 255, 0)
-                cv2.rectangle(debug_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                
-                # 3. Add the GREEN text
-                cv2.putText(
-                    debug_image, 
-                    "Hammer", 
-                    (x1, y1 - 10), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 
-                    0.6, 
-                    (0, 255, 0), 
-                    2
-                )
-
-            # NETWORK HACK: Shrink the debug image by 50% before publishing
-            # This cuts the network payload by 75% so rqt_image_view stays smooth
-            debug_small = cv2.resize(debug_image, (0, 0), fx=0.5, fy=0.5)
-
-            # Publish the smaller, smooth image
-            self.debug_pub.publish(self.bridge.cv2_to_imgmsg(debug_small, "bgr8"))
-
-        except Exception as e:
-            self.get_logger().error(f"YOLO Error: {e}")
-        
 
 def main(args=None):
+    """Run the detector node."""
     rclpy.init(args=args)
     node = YoloNode()
     try:
